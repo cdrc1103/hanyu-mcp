@@ -80,6 +80,16 @@ export function voiceProblem() {
 }
 
 // ── Speaking ──────────────────────────────────────────────────────────────────
+// Safari 16.4+: ask for the "playback" audio session, so iOS does not treat speech
+// as ambient sound that the ring/silent switch mutes.
+function usePlaybackSession() {
+  try {
+    if (navigator.audioSession) navigator.audioSession.type = "playback";
+  } catch {
+    // not supported — the system default applies
+  }
+}
+
 // Browsers refuse to start speech until the page has seen a user gesture, and
 // iOS Safari is strict about it. Speaking a silent utterance from the first tap
 // unlocks later, programmatic speech (e.g. a question that auto-plays).
@@ -87,31 +97,53 @@ let unlocked = false;
 export function unlockSpeech() {
   if (unlocked || !synth) return;
   unlocked = true;
+  usePlaybackSession();
   const u = new SpeechSynthesisUtterance(" ");
   u.volume = 0;
   synth.speak(u);
 }
 if (typeof document !== "undefined") {
-  for (const type of ["touchend", "click", "keydown"]) {
-    document.addEventListener(type, unlockSpeech, { once: true, capture: true });
+  // Bubble phase, after the tapped element's own handler: if that handler already
+  // spoke, nothing is queued here. A silent utterance queued ahead of it would be
+  // cancelled by speak(), and Safari can then drop the real one as well.
+  for (const type of ["click", "keydown"]) {
+    document.addEventListener(type, unlockSpeech);
   }
+  // iOS can leave the speech queue stuck when a Home Screen app is backgrounded
+  // mid-sentence, so clear it on the way out.
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") stopSpeaking();
+  });
 }
 
 export function stopSpeaking() {
   if (synth) synth.cancel();
 }
 
+// WebKit can garbage-collect an utterance that nothing references, cutting it off.
+const queued = [];
+
 // Speak each text in order, replacing whatever is playing. Only the Chinese
 // characters of each text are spoken; returns false when there was nothing to say.
 export function speak(...texts) {
   const parts = texts.map(speakableText).filter(Boolean);
-  if (!parts.length || !canSpeak()) return false;
-  synth.cancel();
+  if (!parts.length || !synth) return false;
+  // Re-read the voices: the ones held from an earlier load can go stale on iOS,
+  // and an utterance with a stale voice plays nothing.
+  refreshVoices();
+  if (!canSpeak()) return false;
+  usePlaybackSession();
+  unlocked = true;
+  // cancel() on an idle queue can swallow the next utterance in Safari.
+  if (synth.speaking || synth.pending) synth.cancel();
+  if (synth.paused) synth.resume();
+  queued.length = 0;
   for (const part of parts) {
     const u = new SpeechSynthesisUtterance(part);
     if (voice) u.voice = voice;
     u.lang = voice ? voice.lang : "zh-CN";
     u.rate = SPEECH_RATE;
+    queued.push(u);
     synth.speak(u);
   }
   return true;
