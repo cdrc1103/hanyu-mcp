@@ -556,11 +556,11 @@ function renderPinyinBlock(pinyin, tone, show, card) {
     if (spans) {
       studyEl.pinyin.className = "card-pinyin";
       studyEl.pinyin.replaceChildren(
-        ...spans.flatMap((syl, i) => {
+        ...spans.flatMap((syl) => {
           const el = document.createElement("span");
           el.className = `tone-${syl.tone}`;
           el.textContent = syl.text;
-          return syl.gap && i > 0 ? [" ", el] : [el];
+          return syl.sep ? [syl.sep, el] : [el];
         })
       );
     }
