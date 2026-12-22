@@ -29,8 +29,8 @@ const TONE_MARKS = {
 };
 
 // Letters that may legally start / end a syllable. Deliberately a little
-// over-permissive (e.g. it accepts "ju" for "jü"): the segmenter below only has
-// to find *a* split with the right syllable count, not validate pinyin.
+// over-permissive (e.g. it accepts "zhin"): the orthography rule in
+// pinyinSyllables, not this pattern, decides where one syllable ends.
 const SYLLABLE =
   /^(?:zh|ch|sh|[bpmfdtnlgkhjqxzcsrwy])?(?:iang|iong|uang|ueng|ang|eng|ing|ong|ian|iao|uai|uan|van|ai|ei|ao|ou|an|en|er|ia|ie|iu|in|ua|uo|ui|un|ue|ve|vn|a|o|e|i|u|v)$/;
 const MAX_SYLLABLE_LEN = 6; // zhuang, chuang, shuang
@@ -74,49 +74,41 @@ export function splitPinyin(card) {
 }
 
 // Break a pinyin string into per-letter data: base letters (ü → v), the
-// original display character, the tone attached to each letter (0 = none), and
-// the positions where whitespace / apostrophes / hyphens force a syllable break.
+// original display character (case kept), the tone mark on each letter (0 =
+// none), and the separators (spaces, apostrophes, hyphens) keyed by the index
+// of the letter they precede.
 function scan(pinyin) {
   const base = [];
   const orig = [];
   const tone = [];
-  const breaks = new Set();
-  const text = pinyin.toLowerCase().normalize("NFC").replace(/u:/g, "ü");
+  const breaks = new Map();
+  const text = pinyin.normalize("NFC").replace(/u:/g, "ü").replace(/U:/g, "Ü");
   for (const ch of text) {
-    if (TONE_MARKS[ch]) {
-      base.push(TONE_MARKS[ch][0]);
+    const lower = ch.toLowerCase();
+    const marked = TONE_MARKS[lower];
+    if (marked || /[a-zü]/.test(lower)) {
+      base.push(marked ? marked[0] : lower === "ü" ? "v" : lower);
       orig.push(ch);
-      tone.push(TONE_MARKS[ch][1]);
-    } else if (ch === "ü") {
-      base.push("v");
-      orig.push(ch);
-      tone.push(0);
-    } else if (/[a-z]/.test(ch)) {
-      base.push(ch);
-      orig.push(ch);
-      tone.push(0);
-    } else if (/[0-5]/.test(ch)) {
-      // tone number typed after its syllable ("tui3"); 0 and 5 are neutral
-      if (base.length) tone[tone.length - 1] = ch === "0" ? 5 : Number(ch);
+      tone.push(marked ? marked[1] : 0);
     } else if (ch === "(" || ch === ")" || ch === "（" || ch === "）") {
       // optional-syllable markers: keep the letters, drop the brackets
     } else if (base.length) {
-      breaks.add(base.length);
+      breaks.set(base.length, (breaks.get(base.length) || "") + ch);
     }
   }
   return { base, orig, tone, breaks };
 }
 
 // Segment a pinyin string into exactly `count` syllables, or return null when
-// no valid split exists (erhua "diǎnr", slash alternatives, typos, ...).
-// Each syllable is { text, tone (1-5, 5 = neutral), gap }; `gap` is true when a
-// space separated it from the previous syllable in the source.
+// no valid split exists (erhua "diǎnr", slash alternatives, typos, ...) or the
+// tones are typed as numbers ("tui3"): colours come from tone marks only.
+// Each syllable is { text, tone (1-5, 5 = neutral), sep }; `sep` is whatever
+// separated it from the previous syllable in the source ("" if nothing).
 export function pinyinSyllables(pinyin, count) {
-  if (!pinyin || count < 1) return null;
+  if (!pinyin || count < 1 || /\d/.test(pinyin)) return null;
   const { base, orig, tone, breaks } = scan(pinyin);
   const n = base.length;
   if (n === 0) return null;
-  const dead = new Set();
 
   function toneOf(i, j) {
     let found = 0;
@@ -129,27 +121,38 @@ export function pinyinSyllables(pinyin, count) {
     return found || 5;
   }
 
-  function go(i, left) {
-    if (i === n) return left === 0 ? [] : null;
-    if (left === 0 || dead.has(i * 64 + left)) return null;
-    for (let j = Math.min(n, i + MAX_SYLLABLE_LEN); j > i; j--) {
-      let crosses = false;
-      for (let b = i + 1; b < j; b++) if (breaks.has(b)) crosses = true;
-      if (crosses || toneOf(i, j) === -1) continue;
-      if (!SYLLABLE.test(base.slice(i, j).join(""))) continue;
-      const rest = go(j, left - 1);
-      if (rest) return [[i, j], ...rest];
+  // Standard orthography: a syllable inside a word starts with a consonant; one
+  // starting with a vowel is set off by an apostrophe. So in "zhǐnéng" the n
+  // opens the second syllable, and in "nánfāng" it closes the first.
+  const startsCleanly = (i) => i === 0 || breaks.has(i) || !/[aeiouv]/.test(base[i]);
+
+  function split(strict) {
+    const dead = new Set();
+    function go(i, left) {
+      if (i === n) return left === 0 ? [] : null;
+      if (left === 0 || dead.has(i * 64 + left)) return null;
+      if (strict && !startsCleanly(i)) return null;
+      for (let j = Math.min(n, i + MAX_SYLLABLE_LEN); j > i; j--) {
+        let crosses = false;
+        for (let b = i + 1; b < j; b++) if (breaks.has(b)) crosses = true;
+        if (crosses || toneOf(i, j) === -1) continue;
+        if (!SYLLABLE.test(base.slice(i, j).join(""))) continue;
+        const rest = go(j, left - 1);
+        if (rest) return [[i, j], ...rest];
+      }
+      dead.add(i * 64 + left);
+      return null;
     }
-    dead.add(i * 64 + left);
-    return null;
+    return go(0, count);
   }
 
-  const spans = go(0, count);
+  // The second pass tolerates a missing apostrophe ("kěài" for "kě'ài").
+  const spans = split(true) || split(false);
   if (!spans) return null;
   return spans.map(([i, j]) => ({
     text: orig.slice(i, j).join(""),
     tone: toneOf(i, j),
-    gap: i > 0 && breaks.has(i),
+    sep: breaks.get(i) || "",
   }));
 }
 
